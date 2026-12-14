@@ -1,6 +1,6 @@
 av==19.1.0
 h5py==3.16.0
 numpy==2.5.3
-pillow==13.0.0.post1
+pillow==13.0.0
 pyarrow==26.0.1
 pytest==9.1.1
