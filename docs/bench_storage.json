@@ -1,0 +1,126 @@
+{
+ "episode": 0,
+ "camera": "observation.images.laptop",
+ "frames": 753,
+ "frame_shape": [
+  480,
+  640,
+  3
+ ],
+ "raw_mb": 694.0,
+ "rows": [
+  {
+   "layout": "raw · 무압축 · 청크 1프레임",
+   "params": {
+    "codec": "raw",
+    "compression": null,
+    "chunk_frames": 1
+   },
+   "mb_per_episode_camera": 694.0,
+   "ratio_vs_raw": 1.0,
+   "write_s": 0.4,
+   "random_read_ms": 1.05,
+   "sequential_read_fps": 1425.4,
+   "psnr_db": null
+  },
+  {
+   "layout": "raw · lzf · 청크 1프레임",
+   "params": {
+    "codec": "raw",
+    "compression": "lzf",
+    "chunk_frames": 1
+   },
+   "mb_per_episode_camera": 393.3,
+   "ratio_vs_raw": 1.76,
+   "write_s": 5.09,
+   "random_read_ms": 4.88,
+   "sequential_read_fps": 238.2,
+   "psnr_db": null
+  },
+  {
+   "layout": "raw · gzip-4 · 청크 1프레임",
+   "params": {
+    "codec": "raw",
+    "compression": "gzip",
+    "level": 4,
+    "chunk_frames": 1
+   },
+   "mb_per_episode_camera": 281.9,
+   "ratio_vs_raw": 2.46,
+   "write_s": 15.52,
+   "random_read_ms": 5.21,
+   "sequential_read_fps": 194.8,
+   "psnr_db": null
+  },
+  {
+   "layout": "raw · gzip-4 · 청크 32프레임",
+   "params": {
+    "codec": "raw",
+    "compression": "gzip",
+    "level": 4,
+    "chunk_frames": 32
+   },
+   "mb_per_episode_camera": 282.2,
+   "ratio_vs_raw": 2.46,
+   "write_s": 15.4,
+   "random_read_ms": 148.2,
+   "sequential_read_fps": 6.7,
+   "psnr_db": null
+  },
+  {
+   "layout": "raw · gzip-4 · 청크 32프레임 · 읽기 캐시 64MB",
+   "params": {
+    "codec": "raw",
+    "compression": "gzip",
+    "level": 4,
+    "chunk_frames": 32,
+    "read_cache_mb": 64
+   },
+   "mb_per_episode_camera": 282.2,
+   "ratio_vs_raw": 2.46,
+   "write_s": 15.43,
+   "random_read_ms": 154.63,
+   "sequential_read_fps": 195.8,
+   "psnr_db": null
+  },
+  {
+   "layout": "jpeg · q95",
+   "params": {
+    "codec": "jpeg",
+    "quality": 95
+   },
+   "mb_per_episode_camera": 90.0,
+   "ratio_vs_raw": 7.71,
+   "write_s": 1.87,
+   "random_read_ms": 3.14,
+   "sequential_read_fps": 314.3,
+   "psnr_db": 42.67
+  },
+  {
+   "layout": "jpeg · q90",
+   "params": {
+    "codec": "jpeg",
+    "quality": 90
+   },
+   "mb_per_episode_camera": 64.5,
+   "ratio_vs_raw": 10.76,
+   "write_s": 1.78,
+   "random_read_ms": 2.97,
+   "sequential_read_fps": 364.3,
+   "psnr_db": 39.23
+  },
+  {
+   "layout": "jpeg · q75",
+   "params": {
+    "codec": "jpeg",
+    "quality": 75
+   },
+   "mb_per_episode_camera": 39.6,
+   "ratio_vs_raw": 17.52,
+   "write_s": 1.37,
+   "random_read_ms": 2.36,
+   "sequential_read_fps": 440.1,
+   "psnr_db": 34.75
+  }
+ ]
+}

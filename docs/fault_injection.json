@@ -1,0 +1,125 @@
+[
+ {
+  "fault": "프레임 5개 누락",
+  "expected_check": "frame_drop",
+  "failed_checks": [
+   "frame_drop"
+  ],
+  "detected": true,
+  "only_expected": true,
+  "kept_out_of_version": true,
+  "detail": {
+   "gaps": 1,
+   "missing_frames": 5,
+   "first_gap_at_s": [
+    9.9667
+   ]
+  }
+ },
+ {
+  "fault": "카메라 한 대 시각 50ms 어긋남",
+  "expected_check": "camera_sync",
+  "failed_checks": [
+   "camera_sync"
+  ],
+  "detected": true,
+  "only_expected": true,
+  "kept_out_of_version": true,
+  "detail": {
+   "tolerance_ms": 16.667,
+   "laptop": {
+    "max_offset_ms": 0.001,
+    "frames_over_tolerance": 0
+   },
+   "phone": {
+    "max_offset_ms": 50.001,
+    "frames_over_tolerance": 753
+   }
+  }
+ },
+ {
+  "fault": "action에 NaN 1개",
+  "expected_check": "finite_values",
+  "failed_checks": [
+   "finite_values"
+  ],
+  "detected": true,
+  "only_expected": true,
+  "kept_out_of_version": true,
+  "detail": {
+   "state_non_finite": 0,
+   "action_non_finite": 1
+  }
+ },
+ {
+  "fault": "카메라 2초 멈춤(같은 이미지 반복)",
+  "expected_check": "frozen_camera",
+  "failed_checks": [
+   "frozen_camera"
+  ],
+  "detected": true,
+  "only_expected": true,
+  "kept_out_of_version": false,
+  "detail": {
+   "limit_frames": 15,
+   "laptop": {
+    "frames": 60,
+    "from_frame": 200
+   },
+   "phone": {
+    "frames": 2,
+    "from_frame": 146
+   }
+  }
+ },
+ {
+  "fault": "카메라 한 대 마지막 10프레임 없음",
+  "expected_check": "length_consistency",
+  "failed_checks": [
+   "length_consistency",
+   "camera_sync"
+  ],
+  "detected": true,
+  "only_expected": false,
+  "kept_out_of_version": true,
+  "detail": {
+   "timestamp": 753,
+   "state": 753,
+   "action": 753,
+   "laptop": 753,
+   "laptop_timestamp": 753,
+   "phone": 743,
+   "phone_timestamp": 743
+  }
+ },
+ {
+  "fault": "타임스탬프 순서 뒤바뀜",
+  "expected_check": "timestamp_monotonic",
+  "failed_checks": [
+   "timestamp_monotonic",
+   "frame_drop",
+   "camera_sync"
+  ],
+  "detected": true,
+  "only_expected": false,
+  "kept_out_of_version": true,
+  "detail": {
+   "non_increasing_at": [
+    400
+   ]
+  }
+ },
+ {
+  "fault": "복사 중단으로 파일 절반만 기록",
+  "expected_check": "readable",
+  "failed_checks": [
+   "readable"
+  ],
+  "detected": true,
+  "only_expected": true,
+  "kept_out_of_version": true,
+  "detail": {
+   "error": "OSError: Unable to synchronously open file (truncated file: eof = 63628140, sblock->base_addr = 0, stored_eof = 127256280)"
+  }
+ }
+]
