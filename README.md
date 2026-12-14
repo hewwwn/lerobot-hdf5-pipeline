@@ -1,4 +1,4 @@
-# robot-episode-pipeline
+# lerobot-hdf5-pipeline
 
 공개 로봇 데이터셋(LeRobot v3.0)을 에피소드별 HDF5로 바꾸는 파이프라인입니다. 변환할 때마다 검증을 돌리고, 원본 파일의 출처와 버전을 RDB 메타데이터로 남깁니다. 실패한 작업은 다시 돌리고(Retry), 변환 기준이 바뀌면 지난 데이터를 새 버전으로 다시 만듭니다(Backfill).
 
