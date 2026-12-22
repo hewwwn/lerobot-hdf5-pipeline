@@ -6,6 +6,7 @@
   python -m pipeline.cli backfill koch_pick_place_5_lego --version v2 --resize 224
   python -m pipeline.cli verify   koch_pick_place_5_lego --version v1
   python -m pipeline.cli report   koch_pick_place_5_lego
+  python -m pipeline.cli serve    --port 8000      # read-only catalog API (pipeline/api.py)
 """
 from __future__ import annotations
 
@@ -43,9 +44,16 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("verify"); p.add_argument("dataset"); p.add_argument("--version", required=True)
     p = sub.add_parser("report"); p.add_argument("dataset")
+    p = sub.add_parser("serve"); p.add_argument("--host", default="0.0.0.0"); p.add_argument("--port", type=int, default=8000)
 
     a = ap.parse_args(argv)
     paths = Paths(storage_root() if a.root is None else __import__("pathlib").Path(a.root))
+    if a.cmd == "serve":
+        import uvicorn
+
+        from .api import create_app
+        uvicorn.run(create_app(catalog_target(paths)), host=a.host, port=a.port)
+        return 0
     cat = Catalog(catalog_target(paths))
     ctx = Ctx(paths, cat, Metrics())
     run_id = cat.start_run(a.cmd, vars(a))

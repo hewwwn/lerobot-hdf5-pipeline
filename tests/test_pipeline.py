@@ -174,3 +174,14 @@ def test_raw_codec_roundtrip(ctx):
         ds = f["observation/images/left"]
         assert ds.chunks == (4, 48, 64, 3) and ds.compression == "gzip"
     assert validate_episode(p, 10).ok
+
+
+def test_missing_raw_file_fails_without_retrying(ctx, lerobot_root):
+    ingest(ctx, DS)
+    (lerobot_root / "videos" / "observation.images.left" / "chunk-000" / "file-001.mp4").unlink()
+    convert(ctx, DS, "v1", backoff_s=0, max_invalid_fraction=0.4)
+    row = ctx.cat.one("""SELECT f.status, f.attempts, f.last_error FROM episode_file f JOIN episode e ON e.id=f.episode_id
+                         WHERE e.episode_index = 2""")
+    assert row["status"] == "failed" and row["attempts"] == 1
+    assert "FileNotFoundError" in row["last_error"]
+    assert ctx.metrics.counters.get("retries", 0) == 0

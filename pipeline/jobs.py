@@ -20,6 +20,12 @@ class TransientError(OSError):
     """Errors worth retrying: NAS write hiccups, lost mounts, timeouts."""
 
 
+# OSErrors that mean the input is not there. They fail the episode at once
+# instead of using up the retries; `retry` picks it up after the file (or the
+# mount) is back.
+MISSING_INPUT = (FileNotFoundError, NotADirectoryError, IsADirectoryError)
+
+
 @dataclass
 class Ctx:
     paths: Paths
@@ -180,6 +186,12 @@ def convert_one(ctx, source, ep_meta, target, params, provenance, fps, prev_atte
             log_event("episode converted", episode=ep_meta["episode_index"], attempt=attempts, ms=ms,
                       valid=report.ok, failed_checks=[r.check for r in report.failed()])
             return {"status": "done", "attempts": attempts, "sha256": sha, "report": report}
+        except MISSING_INPUT as e:  # a raw file is gone: retrying now will not bring it back
+            last_error = f"{type(e).__name__}: {e}"
+            if run_id:
+                ctx.cat.event(run_id, "convert", "failed", episode_id, None, last_error)
+            log_event("episode input missing", episode=ep_meta["episode_index"], error=last_error)
+            return {"status": "failed", "attempts": attempts, "error": last_error}
         except (TransientError, OSError) as e:
             last_error = f"{type(e).__name__}: {e}"
             ctx.metrics.inc("retries")

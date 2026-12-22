@@ -40,12 +40,33 @@ python -m pipeline.cli retry    koch_pick_place_5_lego --version v1 # failed·co
 python -m pipeline.cli verify   koch_pick_place_5_lego --version v1 # 저장된 파일 해시 재확인
 python -m pipeline.cli backfill koch_pick_place_5_lego --version v2 --resize 224
 python -m pipeline.cli report   koch_pick_place_5_lego
-python -m pytest -q                                                 # SQLite로 25개
-PG_TEST_URL=postgresql://user@host/postgres python -m pytest -q     # PostgreSQL에서도 같은 테스트를 돌려 40개
+python -m pipeline.cli serve    --port 8000                         # 읽기 전용 데이터셋 조회 API
+python -m pytest -q                                                 # SQLite로 31개
+PG_TEST_URL=postgresql://user@host/postgres python -m pytest -q     # PostgreSQL에서도 같은 테스트를 돌려 52개
 
 # 메타데이터 DB를 PostgreSQL에 둘 때 (기본은 $NAS_ROOT/meta/catalog.sqlite)
 export CATALOG_URL=postgresql://user@host/catalog
+
+# Docker: 저장소 루트를 /nas로 붙임
+docker build -t lhp .
+docker run --rm -v $NAS_ROOT:/nas lhp convert koch_pick_place_5_lego --version v1
+docker run -d -v $NAS_ROOT:/nas -p 8000:8000 lhp serve
 ```
+
+## 데이터셋 조회 API (`pipeline/api.py`)
+
+학습하는 사람이 "어떤 버전이 있고, 그 버전에 어떤 파일이 들어 있고, 각 파일이 어느 원본에서 왔는지"를 DB에 직접 붙지 않고 확인하는 읽기 전용 API입니다(FastAPI). CLI와 같은 메타데이터 DB를 읽고 쓰지는 않으며, 요청마다 연결을 따로 열어 변환 작업과 함께 돌릴 수 있습니다.
+
+| 경로 | 돌려주는 것 |
+|---|---|
+| `GET /health` | DB 연결 확인, 엔진(sqlite · postgresql) |
+| `GET /datasets` | 데이터셋, 원본 저장소·리비전·라이선스, 에피소드 수 |
+| `GET /datasets/{name}/versions` | 버전별 상태(building · held · complete), 격리 허용 비율, 상태별 에피소드 수, MANIFEST 해시 |
+| `GET /datasets/{name}/versions/{version}` | 위 내용 + 변환 설정, 실패한 검사별 수, 격리된 에피소드 |
+| `GET /datasets/{name}/versions/{version}/episodes` | 에피소드 파일 목록. `status`(ok 등)·`task`(부분 일치)로 거르고 `limit`·`offset`으로 나눔 |
+| `GET /datasets/{name}/versions/{version}/episodes/{index}` | 파일 경로·해시·시도 횟수, 검사 결과 전체, 원본 추적(원본 저장소 리비전 → 이 에피소드를 잘라 온 parquet·영상 파일과 그 sha256) |
+
+없는 이름은 404, 허용되지 않는 `status`는 422입니다.
 
 ## 에피소드 HDF5 구조
 
@@ -128,12 +149,14 @@ LeRobot v3.0은 여러 에피소드를 한 parquet과 카메라별 mp4 하나에
 
 실제 데이터로 확인한 것:
 
-- **일시 오류 재시도:** `FAULT_TRANSIENT=3,7:1`로 에피소드 3과 7의 첫 쓰기를 실패시켰습니다. 두 에피소드 모두 두 번째 시도에서 변환됐고 시도 횟수가 DB에 남았습니다. 데이터 오류(예: 행 범위가 다른 에피소드를 가리킴)는 재시도하지 않고 바로 `failed`로 둡니다.
+- **일시 오류 재시도:** `FAULT_TRANSIENT=3,7:1`로 에피소드 3과 7의 첫 쓰기를 실패시켰습니다. 두 에피소드 모두 두 번째 시도에서 변환됐고 시도 횟수가 DB에 남았습니다. 데이터 오류(예: 행 범위가 다른 에피소드를 가리킴)는 재시도하지 않고 바로 `failed`로 둡니다. 원본 파일이 없을 때(`FileNotFoundError` 등)도 같습니다. 처음에는 모든 `OSError`를 일시 오류로 보고 세 번 재시도했는데, 기다려도 파일이 생기지 않으므로 바로 `failed`로 두고, 파일이나 마운트가 돌아온 뒤 `retry`로 다시 돌리게 바꿨습니다.
 - **저장 뒤 손상:** 변환된 에피소드 5의 파일 중간 1바이트를 바꿨습니다. `verify`가 해시 불일치로 `corrupt` 처리하고 버전을 `building`으로 되돌렸고, `retry`가 원본에서 다시 만든 뒤 `verify`를 통과했습니다.
 - **증분 처리:** 영상 파일 1개분을 더 받은 뒤 `ingest` → `convert`를 다시 돌리자 새 에피소드 9개만 변환하고 기존 10개는 건너뛰었습니다.
 - **Backfill:** v2(224×224 사본 추가)를 만드는 동안 v1의 HDF5와 MANIFEST의 sha256이 전후로 같았습니다. 각 버전은 별도 디렉터리에 쌓이고, 쓰기는 임시 파일에 한 뒤 이름을 바꿉니다.
 
-테스트(`tests/`, SQLite 25개 · PostgreSQL 포함 40개)는 작은 가짜 LeRobot 데이터셋을 만들어 같은 경우를 확인합니다. 포함된 경우는 다음과 같습니다: 재시도 한도 초과 → `retry`로 복구, 버전 설정 변경 거부, 원본 파일 변경 거부, 불량 에피소드 격리(허용 안 → `held`, 허용 → `complete`와 `quarantined` 기록), 두 번째 작업자의 점유 거부.
+테스트(`tests/`, SQLite 31개 · PostgreSQL 포함 52개)는 작은 가짜 LeRobot 데이터셋을 만들어 같은 경우를 확인합니다. 포함된 경우는 다음과 같습니다: 재시도 한도 초과 → `retry`로 복구, 버전 설정 변경 거부, 원본 파일 변경 거부, 불량 에피소드 격리(허용 안 → `held`, 허용 → `complete`와 `quarantined` 기록), 두 번째 작업자의 점유 거부, 원본 파일이 없을 때 재시도 없이 실패, 조회 API의 응답과 원본 추적.
+
+CI(`.github/workflows/test.yml`)는 두 가지를 돌립니다. `pytest`는 위 테스트를 SQLite와 PostgreSQL 16 서비스 컨테이너에서 돌립니다. `docker`는 이미지를 빌드하고 `scripts/docker_smoke.sh`로 이미지 안에서 ingest → convert → verify → report를 돌린 뒤, 같은 이미지로 API를 띄워 버전 상태·격리·원본 추적을 확인합니다(메타데이터 DB는 PostgreSQL).
 
 ## 저장 방식 비교 (`scripts/bench_storage.py`, `docs/bench_storage.json`)
 
@@ -164,6 +187,7 @@ LeRobot v3.0은 여러 에피소드를 한 parquet과 카메라별 mp4 하나에
 
 - PostgreSQL은 테스트와 10개 에피소드 변환으로만 돌렸고, 여러 작업자가 오래 함께 쓰는 운영 부하는 시험하지 않았습니다.
 - 작업 점유는 "두 번째 작업자가 이미 점유된 행을 건너뛰는지"만 시험했고, 여러 프로세스가 실제로 동시에 도는 상황과 1시간 뒤 회수는 시험하지 않았습니다.
-- Dockerfile은 작성했지만 이 환경에 Docker 데몬이 없어 이미지를 빌드해 보지 못했습니다.
+- Docker 이미지는 CI와 로컬에서 가짜 데이터셋(에피소드 3개)으로만 돌렸습니다. 실제 데이터를 이미지로 변환하거나, 컨테이너를 여러 개 띄워 나눠 처리해 보지는 않았습니다.
+- 조회 API에는 인증이 없습니다. 사내망 안에서 읽기 전용으로 쓰는 것을 전제로 했습니다.
 - 시간 동기화 검사는 기록된 시각을 비교합니다. LeRobot 데이터는 이미 프레임과 상태 행이 짝지어져 있습니다. 센서마다 따로 기록된 원시 스트림을 맞추는 리샘플링은 하지 않았습니다.
 - ROS 2 bag(MCAP)은 다루지 않았습니다.
