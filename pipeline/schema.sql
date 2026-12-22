@@ -1,6 +1,7 @@
 -- Metadata store for the robot episode pipeline.
--- Written in the subset of SQL that SQLite and PostgreSQL share, so the same
--- schema can move to Postgres when the store is shared by several workers.
+-- One schema for SQLite and PostgreSQL. `id INTEGER PRIMARY KEY` is SQLite's
+-- auto-increment key; pipeline/catalog.py rewrites it to an identity column
+-- for PostgreSQL. Sizes are BIGINT: raw videos and episode files can pass 2 GB.
 
 CREATE TABLE IF NOT EXISTS dataset (
     id              INTEGER PRIMARY KEY,
@@ -18,7 +19,7 @@ CREATE TABLE IF NOT EXISTS raw_file (
     dataset_id    INTEGER NOT NULL REFERENCES dataset(id),
     path          TEXT NOT NULL,            -- relative to the raw dataset root
     sha256        TEXT NOT NULL,
-    bytes         INTEGER NOT NULL,
+    bytes         BIGINT NOT NULL,
     registered_at TEXT NOT NULL,
     UNIQUE (dataset_id, path)
 );
@@ -42,8 +43,9 @@ CREATE TABLE IF NOT EXISTS dataset_version (
     converter_version TEXT NOT NULL,
     params_json       TEXT NOT NULL,        -- image codec, chunking, derived fields
     created_at        TEXT NOT NULL,
-    status            TEXT NOT NULL DEFAULT 'building',   -- building | complete | retired
-    manifest_sha256   TEXT,                 -- set when every episode is converted and valid
+    max_invalid_fraction REAL NOT NULL DEFAULT 0.05,  -- share of episodes that may be quarantined
+    status            TEXT NOT NULL DEFAULT 'building',   -- building | held | complete | retired
+    manifest_sha256   TEXT,                 -- set when the version is complete
     UNIQUE (dataset_id, version)
 );
 
@@ -55,7 +57,7 @@ CREATE TABLE IF NOT EXISTS episode_file (
     dataset_version_id INTEGER NOT NULL REFERENCES dataset_version(id),
     path               TEXT,
     sha256             TEXT,
-    bytes              INTEGER,
+    bytes              BIGINT,
     status             TEXT NOT NULL DEFAULT 'pending',  -- pending | running | ok | invalid | failed | corrupt
     attempts           INTEGER NOT NULL DEFAULT 0,
     last_error         TEXT,

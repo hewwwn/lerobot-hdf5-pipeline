@@ -13,7 +13,7 @@ import argparse
 import json
 import sys
 
-from .catalog import Catalog
+from .catalog import Catalog, catalog_target
 from .common import Metrics, Paths, storage_root
 from .jobs import Ctx, convert, ingest, verify
 
@@ -35,6 +35,8 @@ def main(argv=None) -> int:
         p.add_argument("--resize", type=int, default=None, help="also store a square resized copy")
         p.add_argument("--episodes", type=str, default=None, help="comma separated episode indices")
         p.add_argument("--max-attempts", type=int, default=3)
+        p.add_argument("--max-invalid-fraction", type=float, default=None,
+                       help="share of episodes a new version may quarantine (default 0.05); fixed per version")
 
     p = sub.add_parser("retry"); p.add_argument("dataset"); p.add_argument("--version", required=True)
     p.add_argument("--max-attempts", type=int, default=6)
@@ -44,7 +46,7 @@ def main(argv=None) -> int:
 
     a = ap.parse_args(argv)
     paths = Paths(storage_root() if a.root is None else __import__("pathlib").Path(a.root))
-    cat = Catalog(paths.db)
+    cat = Catalog(catalog_target(paths))
     ctx = Ctx(paths, cat, Metrics())
     run_id = cat.start_run(a.cmd, vars(a))
     status = "ok"
@@ -53,7 +55,8 @@ def main(argv=None) -> int:
             out = ingest(ctx, a.dataset)
         elif a.cmd in ("convert", "backfill"):
             out = convert(ctx, a.dataset, a.version, build_params(a), max_attempts=a.max_attempts,
-                          episodes=[int(x) for x in a.episodes.split(",")] if a.episodes else None, run_id=run_id)
+                          episodes=[int(x) for x in a.episodes.split(",")] if a.episodes else None, run_id=run_id,
+                          max_invalid_fraction=a.max_invalid_fraction)
         elif a.cmd == "retry":
             v = cat.one("""SELECT params_json FROM dataset_version v JOIN dataset d ON d.id=v.dataset_id
                            WHERE d.name=? AND v.version=?""", a.dataset, a.version)
@@ -91,7 +94,7 @@ def report(cat: Catalog, name: str) -> dict:
                         WHERE d.name=? ORDER BY v.id""", name):
         st = {r["status"]: r["n"] for r in cat.all(
             "SELECT status, COUNT(*) n FROM episode_file WHERE dataset_version_id=? GROUP BY status", v["id"])}
-        size = cat.one("SELECT COALESCE(SUM(bytes),0) b FROM episode_file WHERE dataset_version_id=?", v["id"])["b"]
+        size = cat.one("SELECT CAST(COALESCE(SUM(bytes),0) AS BIGINT) b FROM episode_file WHERE dataset_version_id=?", v["id"])["b"]
         fails = {r["check_name"]: r["n"] for r in cat.all(
             """SELECT r.check_name, COUNT(*) n FROM validation_result r JOIN episode_file f ON f.id=r.episode_file_id
                WHERE f.dataset_version_id=? AND r.passed=0 GROUP BY r.check_name""", v["id"])}

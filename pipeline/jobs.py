@@ -65,7 +65,7 @@ def ingest(ctx: Ctx, name: str) -> dict:
 # -------------------------------------------------------------------- convert
 def convert(ctx: Ctx, name: str, version: str, params: dict | None = None, *, max_attempts: int = 3,
             episodes: list[int] | None = None, only_status: tuple[str, ...] | None = None, run_id: int | None = None,
-            backoff_s: float = 0.5) -> dict:
+            backoff_s: float = 0.5, max_invalid_fraction: float | None = None) -> dict:
     """Bring every registered episode into `version`. Safe to re-run: episodes
     whose output exists, matches its recorded hash and was built from the same
     raw inputs are skipped. Episodes registered after the version was first
@@ -77,7 +77,7 @@ def convert(ctx: Ctx, name: str, version: str, params: dict | None = None, *, ma
     ds_row = cat.one("SELECT * FROM dataset WHERE name = ?", name)
     if ds_row is None:
         raise SystemExit(f"dataset {name} is not ingested")
-    version_id = cat.get_or_create_version(ds_row["id"], version, CONVERTER_VERSION, params)
+    version_id = cat.get_or_create_version(ds_row["id"], version, CONVERTER_VERSION, params, max_invalid_fraction)
     source = LeRobotV3(ctx.paths.raw_dataset(name))
     by_index = {e["episode_index"]: e for e in source.episodes()}
     out_dir = ctx.paths.version_dir(name, version)
@@ -87,7 +87,7 @@ def convert(ctx: Ctx, name: str, version: str, params: dict | None = None, *, ma
         eps = [e for e in eps if e["episode_index"] in set(episodes)]
     for e in eps:
         cat.con.execute(
-            "INSERT OR IGNORE INTO episode_file (episode_id, dataset_version_id, updated_at) VALUES (?,?,?)",
+            "INSERT INTO episode_file (episode_id, dataset_version_id, updated_at) VALUES (?,?,?) ON CONFLICT DO NOTHING",
             (e["id"], version_id, now()),
         )
 
@@ -228,7 +228,7 @@ def up_to_date(row, target: Path, input_sha: str) -> bool:
 
 def claim(cat: Catalog, episode_file_id: int, stale_after_s: int = 3600) -> bool:
     with cat.tx() as con:
-        r = con.execute("SELECT status, updated_at FROM episode_file WHERE id = ?", (episode_file_id,)).fetchone()
+        r = con.execute("SELECT status, updated_at FROM episode_file WHERE id = ?" + cat.lock_row, (episode_file_id,)).fetchone()
         if r["status"] == "running":
             age = time.time() - _epoch(r["updated_at"])
             if age < stale_after_s:
@@ -253,31 +253,68 @@ def duplicate_of(cat: Catalog, version_id: int, file_id: int, content_sha: str |
 
 
 def finalize_version(ctx: Ctx, name: str, version: str, version_id: int) -> str:
-    """A version is complete only when every registered episode converted and
-    passed its error-level checks. The manifest pins exactly which files it holds."""
+    """Decide whether a version can be released.
+
+    building  some episode is not finished yet (pending, running, failed, corrupt)
+    held      every episode is finished, but more episodes failed validation
+              than the version allows (max_invalid_fraction); nothing is released
+    complete  every episode is finished and the invalid ones fit the allowance:
+              they are quarantined, i.e. left out of the manifest and listed in
+              it with the checks they failed, so the release is not blocked by a
+              few bad recordings and nobody has to guess what was dropped
+
+    The manifest pins exactly which files the version holds."""
     cat = ctx.cat
     rows = cat.all(
-        """SELECT e.episode_index, f.status, f.path, f.sha256, f.bytes FROM episode_file f
+        """SELECT f.id, e.episode_index, f.status, f.path, f.sha256, f.bytes FROM episode_file f
            JOIN episode e ON e.id = f.episode_id WHERE f.dataset_version_id = ? ORDER BY e.episode_index""",
         version_id)
-    statuses = {r["status"] for r in rows}
-    registered = cat.one("""SELECT COUNT(*) n FROM episode WHERE dataset_id =
-                            (SELECT dataset_id FROM dataset_version WHERE id = ?)""", version_id)["n"]
-    if rows and len(rows) == registered and statuses == {"ok"}:
-        manifest = {"dataset": name, "version": version, "episodes": [dict(r) for r in rows]}
-        body = json.dumps(manifest, sort_keys=True, indent=1)
-        msha = sha256_text([body])
-        path = ctx.paths.version_dir(name, version) / "MANIFEST.json"
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(body)
-        os.replace(tmp, path)
-        cat.con.execute("UPDATE dataset_version SET status='complete', manifest_sha256=? WHERE id=?", (msha, version_id))
-        return "complete"
-    stale = ctx.paths.version_dir(name, version) / "MANIFEST.json"
-    if stale.exists():
-        stale.unlink()  # a manifest must never describe an incomplete version
-    cat.con.execute("UPDATE dataset_version SET status='building', manifest_sha256=NULL WHERE id=?", (version_id,))
-    return "building"
+    v = cat.one("""SELECT max_invalid_fraction, (SELECT COUNT(*) FROM episode e WHERE e.dataset_id = dv.dataset_id) n
+                   FROM dataset_version dv WHERE dv.id = ?""", version_id)
+    registered = v["n"]
+    unfinished = [r for r in rows if r["status"] not in ("ok", "invalid")]
+    invalid = [r for r in rows if r["status"] == "invalid"]
+    allowed = int(v["max_invalid_fraction"] * registered + 1e-9)  # floor: 5% of 19 episodes is 0
+
+    if not rows or len(rows) < registered or unfinished:
+        status = "building"
+    elif len(invalid) > allowed:
+        status = "held"
+        log_event("version held: too many invalid episodes", dataset=name, version=version,
+                  invalid=len(invalid), allowed=allowed, registered=registered)
+    else:
+        status = "complete"
+
+    path = ctx.paths.version_dir(name, version) / "MANIFEST.json"
+    if status != "complete":
+        if path.exists():
+            path.unlink()  # a manifest must never describe an unreleased version
+        cat.con.execute("UPDATE dataset_version SET status=?, manifest_sha256=NULL WHERE id=?", (status, version_id))
+        return status
+
+    keep = ("episode_index", "status", "path", "sha256", "bytes")
+    manifest = {
+        "dataset": name, "version": version,
+        "episodes": [{k: r[k] for k in keep} for r in rows if r["status"] == "ok"],
+        "quarantined": [{"episode_index": r["episode_index"], "failed_checks": failed_checks(cat, r["id"])}
+                        for r in invalid],
+        "policy": {"max_invalid_fraction": v["max_invalid_fraction"], "registered": registered, "allowed_invalid": allowed},
+    }
+    body = json.dumps(manifest, sort_keys=True, indent=1)
+    msha = sha256_text([body])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(body)
+    os.replace(tmp, path)
+    cat.con.execute("UPDATE dataset_version SET status='complete', manifest_sha256=? WHERE id=?", (msha, version_id))
+    ctx.metrics.inc("episodes_quarantined", len(invalid))
+    return "complete"
+
+
+def failed_checks(cat: Catalog, episode_file_id: int) -> list[str]:
+    return [r["check_name"] for r in cat.all(
+        """SELECT check_name FROM validation_result WHERE episode_file_id = ? AND passed = 0 AND severity = 'error'
+           ORDER BY check_name""", episode_file_id)]
 
 
 # --------------------------------------------------------------------- verify

@@ -14,9 +14,11 @@ DS = "toy"
 
 
 @pytest.fixture
-def ctx(lerobot_root):
+def ctx(lerobot_root, catalog_target):
     paths = Paths(lerobot_root.parent.parent)
-    return Ctx(paths, Catalog(paths.db), Metrics())
+    cat = Catalog(catalog_target or paths.db)
+    yield Ctx(paths, cat, Metrics())
+    cat.close()
 
 
 def statuses(ctx, version):
@@ -60,14 +62,53 @@ def test_convert_writes_hdf5_with_provenance_and_sync(ctx):
         assert np.allclose(f["observation/images/left_timestamp"][:], f["timestamp"][:], atol=1e-3)
 
 
-def test_duplicate_episode_is_kept_out_of_version(ctx):
+def test_too_many_invalid_episodes_hold_the_version(ctx):
     ingest(ctx, DS)
-    out = convert(ctx, DS, "v1", backoff_s=0)
+    out = convert(ctx, DS, "v1", backoff_s=0)  # default allowance 5% of 3 episodes = 0
     st = statuses(ctx, "v1")
     assert st[0] == "ok" and st[1] == "ok"
     assert st[2] == "invalid"  # same state/action as episode 0
-    assert out["version_status"] == "building"
+    assert out["version_status"] == "held"
     assert not (ctx.paths.version_dir(DS, "v1") / "MANIFEST.json").exists()
+
+
+def test_invalid_episode_is_quarantined_within_allowance(ctx):
+    ingest(ctx, DS)
+    out = convert(ctx, DS, "v1", backoff_s=0, max_invalid_fraction=0.4)  # 1 of 3 allowed
+    assert out["version_status"] == "complete"
+    m = json.loads((ctx.paths.version_dir(DS, "v1") / "MANIFEST.json").read_text())
+    assert [e["episode_index"] for e in m["episodes"]] == [0, 1]
+    assert m["quarantined"] == [{"episode_index": 2, "failed_checks": ["duplicate_episode"]}]
+    assert m["policy"]["allowed_invalid"] == 1
+
+
+def test_unfinished_episode_keeps_version_building(ctx, monkeypatch):
+    ingest(ctx, DS)
+    monkeypatch.setenv("FAULT_TRANSIENT", "1:5")
+    out = convert(ctx, DS, "v1", max_attempts=2, backoff_s=0, max_invalid_fraction=0.4)
+    assert out["version_status"] == "building"  # a failed episode is not a quarantined one
+
+
+def test_quarantine_allowance_is_fixed_per_version(ctx):
+    ingest(ctx, DS)
+    convert(ctx, DS, "v1", backoff_s=0)
+    with pytest.raises(ValueError, match="different settings"):
+        convert(ctx, DS, "v1", backoff_s=0, max_invalid_fraction=0.4)
+
+
+def test_claim_is_exclusive(ctx, catalog_target):
+    from pipeline.catalog import Catalog
+    from pipeline.jobs import claim
+
+    ingest(ctx, DS)
+    convert(ctx, DS, "v1", backoff_s=0)
+    fid = ctx.cat.one("SELECT id FROM episode_file ORDER BY id LIMIT 1")["id"]
+    other = Catalog(catalog_target or ctx.paths.db)  # a second worker with its own connection
+    try:
+        assert claim(ctx.cat, fid) is True
+        assert claim(other, fid) is False  # still running and fresh: the second worker backs off
+    finally:
+        other.close()
 
 
 def test_rerun_skips_finished_episodes(ctx):

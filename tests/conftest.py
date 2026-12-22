@@ -5,6 +5,8 @@ episode 2 is in a second file. Episode 2 copies episode 0's state/action so
 the duplicate check has something to find.
 """
 import json
+import os
+import uuid
 from pathlib import Path
 
 import av
@@ -90,3 +92,25 @@ def lerobot_root(tmp_path):
         _encode(root / "videos" / c / "chunk-000" / "file-000.mp4", LENGTHS[0] + LENGTHS[1], seed=1)
         _encode(root / "videos" / c / "chunk-000" / "file-001.mp4", LENGTHS[2], seed=2)
     return root
+
+
+# Every pipeline test runs on SQLite, and also on PostgreSQL when PG_TEST_URL
+# points at a server where the user may create databases (CI starts one).
+BACKENDS = ["sqlite"] + (["postgres"] if os.environ.get("PG_TEST_URL") else [])
+
+
+@pytest.fixture(params=BACKENDS)
+def catalog_target(request):
+    if request.param == "sqlite":
+        yield None  # the test uses the SQLite file on its storage root
+        return
+    import psycopg
+
+    admin = os.environ["PG_TEST_URL"]
+    name = "lhp_" + uuid.uuid4().hex[:12]
+    with psycopg.connect(admin, autocommit=True) as c:
+        c.execute(f"CREATE DATABASE {name}")
+    base = admin.rsplit("/", 1)[0]
+    yield f"{base}/{name}"
+    with psycopg.connect(admin, autocommit=True) as c:
+        c.execute(f"DROP DATABASE {name} WITH (FORCE)")

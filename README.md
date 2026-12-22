@@ -35,11 +35,16 @@ export NAS_ROOT=/path/to/nas
 python scripts/fetch_lerobot.py lerobot/koch_pick_place_5_lego --revision af1f4ff7... --files 0,1
 python -m pipeline.cli ingest   koch_pick_place_5_lego              # 원본 해시 기록, 에피소드 등록
 python -m pipeline.cli convert  koch_pick_place_5_lego --version v1 # 변환 + 검증 (다시 돌리면 바뀐 것만)
+                                     # --max-invalid-fraction 0.05: 격리를 허용할 에피소드 비율(버전마다 고정)
 python -m pipeline.cli retry    koch_pick_place_5_lego --version v1 # failed·corrupt만 다시
 python -m pipeline.cli verify   koch_pick_place_5_lego --version v1 # 저장된 파일 해시 재확인
 python -m pipeline.cli backfill koch_pick_place_5_lego --version v2 --resize 224
 python -m pipeline.cli report   koch_pick_place_5_lego
-python -m pytest -q                                                 # 21개 테스트
+python -m pytest -q                                                 # SQLite로 25개
+PG_TEST_URL=postgresql://user@host/postgres python -m pytest -q     # PostgreSQL에서도 같은 테스트를 돌려 40개
+
+# 메타데이터 DB를 PostgreSQL에 둘 때 (기본은 $NAS_ROOT/meta/catalog.sqlite)
+export CATALOG_URL=postgresql://user@host/catalog
 ```
 
 ## 에피소드 HDF5 구조
@@ -60,14 +65,20 @@ LeRobot v3.0은 여러 에피소드를 한 parquet과 카메라별 mp4 하나에
 
 ## 메타데이터 DB
 
-`pipeline/schema.sql` · SQLite로 돌렸고, SQLite와 PostgreSQL이 함께 지원하는 문법만 썼습니다.
+`pipeline/schema.sql` · 같은 스키마와 쿼리를 SQLite(기본)와 PostgreSQL 16에서 돌립니다. 처음에는 "두 DB 공통 문법"이라고 적었지만 실제로는 SQLite 전용 구문(`INSERT OR IGNORE`, `?` 자리표시자, `lastrowid`, `id INTEGER PRIMARY KEY` 자동 증가)이 섞여 있어 PostgreSQL에서 돌지 않았습니다. 지금은 이렇게 맞췄습니다.
+
+- 삽입은 `RETURNING id`, 중복 무시는 `ON CONFLICT DO NOTHING`으로 바꿨습니다(두 DB 모두 지원).
+- `pipeline/catalog.py`가 PostgreSQL에 연결할 때 `?`를 `%s`로 바꾸고, `id INTEGER PRIMARY KEY`를 identity 열로 바꿔 스키마를 만듭니다.
+- 작업 점유는 SQLite에서는 `BEGIN IMMEDIATE`, PostgreSQL에서는 `SELECT … FOR UPDATE`로 행을 잠근 뒤 `running`으로 바꿉니다.
+- 파일 크기 열은 2GB를 넘을 수 있어 `BIGINT`입니다.
+- 테스트는 같은 코드를 두 DB에서 모두 돌리고(CI에 PostgreSQL 서비스 컨테이너), 실제 데이터 10개 에피소드도 PostgreSQL 카탈로그로 변환·검증했습니다.
 
 | 테이블 | 하는 일 |
 |---|---|
 | `dataset` | 원본 repo와 리비전. 같은 이름으로 다른 리비전을 등록하면 거부 |
 | `raw_file` | NAS의 원본 파일마다 sha256·크기. 등록 뒤 내용이 바뀌면 `ingest`가 멈춤 |
 | `episode` | 에피소드가 어느 원본 파일의 어느 구간에 있는지 |
-| `dataset_version` | 변환 설정 한 묶음(v1, v2). 같은 이름으로 설정을 바꾸면 거부 |
+| `dataset_version` | 변환 설정 한 묶음(v1, v2)과 격리 허용 비율. 상태 building / held / complete. 같은 이름으로 설정을 바꾸면 거부 |
 | `episode_file` | (에피소드, 버전)마다 HDF5 한 개. 상태 pending → running → ok / invalid / failed / corrupt, 시도 횟수, 마지막 오류, 입력 해시, 내용 해시 |
 | `validation_result` | 파일마다 검사 결과와 상세 |
 | `pipeline_run`, `run_event` | 명령 실행 기록과 에피소드별 단계·소요 시간 |
@@ -87,7 +98,17 @@ LeRobot v3.0은 여러 에피소드를 한 parquet과 카메라별 mp4 하나에
 | frozen_camera | 경고 | 같은 이미지가 15프레임(0.5초) 넘게 이어지는지 |
 | duplicate_episode | 오류 | 같은 버전 안에 상태·행동이 똑같은 에피소드가 있는지 |
 
-오류 검사를 하나라도 통과하지 못한 에피소드는 `invalid`가 되고, 버전 MANIFEST에 들어가지 않습니다. 버전은 등록된 에피소드가 전부 `ok`일 때만 `complete`가 됩니다.
+오류 검사를 하나라도 통과하지 못한 에피소드는 `invalid`가 되고 격리됩니다. 처음에는 버전이 "전부 `ok`일 때만 `complete`"였습니다. 그러면 불량 에피소드 하나가 버전 전체의 배포를 끝없이 막아서, 지금은 이렇게 나눕니다.
+
+| 버전 상태 | 조건 | MANIFEST |
+|---|---|---|
+| `building` | 아직 끝나지 않은 에피소드가 있음 (pending · running · failed · corrupt) | 없음 |
+| `held` | 모두 끝났지만 `invalid`가 허용 수를 넘음 | 없음. 원인을 보고 원본을 고치거나 허용 비율이 다른 새 버전을 만듦 |
+| `complete` | 모두 끝났고 `invalid`가 허용 수 이하 | `ok` 에피소드만 담고, 격리한 에피소드는 `quarantined`에 실패한 검사와 함께 적음 |
+
+- 허용 수는 `floor(등록 에피소드 수 × max_invalid_fraction)`이고, 기본값은 0.05입니다. 19개 에피소드면 0개입니다.
+- 허용 비율은 버전을 만들 때 정해지며, 같은 버전 이름으로 바꾸면 거부합니다. 어느 버전이 무엇을 뺐는지가 버전 이름만으로 정해지게 하려는 것입니다.
+- `failed`(변환 자체가 실패)는 격리 대상이 아닙니다. 재시도로 해결할 문제라 버전을 `building`에 둡니다.
 
 ### 결함 주입 결과 (`scripts/inject_faults.py`, 실제 에피소드 0 사용)
 
@@ -112,7 +133,7 @@ LeRobot v3.0은 여러 에피소드를 한 parquet과 카메라별 mp4 하나에
 - **증분 처리:** 영상 파일 1개분을 더 받은 뒤 `ingest` → `convert`를 다시 돌리자 새 에피소드 9개만 변환하고 기존 10개는 건너뛰었습니다.
 - **Backfill:** v2(224×224 사본 추가)를 만드는 동안 v1의 HDF5와 MANIFEST의 sha256이 전후로 같았습니다. 각 버전은 별도 디렉터리에 쌓이고, 쓰기는 임시 파일에 한 뒤 이름을 바꿉니다.
 
-테스트(`tests/`, 21개)는 작은 가짜 LeRobot 데이터셋을 만들어 같은 경우를 확인합니다. 재시도 한도 초과 → `retry`로 복구, 버전 설정 변경 거부, 원본 파일 변경 거부, 중복 에피소드 제외가 여기에 포함됩니다.
+테스트(`tests/`, SQLite 25개 · PostgreSQL 포함 40개)는 작은 가짜 LeRobot 데이터셋을 만들어 같은 경우를 확인합니다. 포함된 경우는 다음과 같습니다: 재시도 한도 초과 → `retry`로 복구, 버전 설정 변경 거부, 원본 파일 변경 거부, 불량 에피소드 격리(허용 안 → `held`, 허용 → `complete`와 `quarantined` 기록), 두 번째 작업자의 점유 거부.
 
 ## 저장 방식 비교 (`scripts/bench_storage.py`, `docs/bench_storage.json`)
 
@@ -141,8 +162,8 @@ LeRobot v3.0은 여러 에피소드를 한 parquet과 카메라별 mp4 하나에
 
 ## 한계
 
-- DB는 SQLite로만 돌렸습니다. 스키마는 PostgreSQL 문법 범위로 썼지만 Postgres에서 실행해 보지 않았습니다.
-- 작업 점유(`running` 상태와 1시간 뒤 회수)는 여러 작업자가 동시에 도는 상황에서 시험하지 않았습니다.
+- PostgreSQL은 테스트와 10개 에피소드 변환으로만 돌렸고, 여러 작업자가 오래 함께 쓰는 운영 부하는 시험하지 않았습니다.
+- 작업 점유는 "두 번째 작업자가 이미 점유된 행을 건너뛰는지"만 시험했고, 여러 프로세스가 실제로 동시에 도는 상황과 1시간 뒤 회수는 시험하지 않았습니다.
 - Dockerfile은 작성했지만 이 환경에 Docker 데몬이 없어 이미지를 빌드해 보지 못했습니다.
 - 시간 동기화 검사는 기록된 시각을 비교합니다. LeRobot 데이터는 이미 프레임과 상태 행이 짝지어져 있습니다. 센서마다 따로 기록된 원시 스트림을 맞추는 리샘플링은 하지 않았습니다.
 - ROS 2 bag(MCAP)은 다루지 않았습니다.
