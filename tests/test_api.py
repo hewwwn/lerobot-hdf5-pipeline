@@ -5,11 +5,11 @@ from fastapi.testclient import TestClient
 from pipeline.api import create_app
 from pipeline.jobs import convert, ingest
 
-from test_pipeline import DS, ctx  # noqa: F401  (fixture)
+from test_pipeline import DS
 
 
 @pytest.fixture
-def client(ctx, catalog_target):  # noqa: F811
+def client(ctx, catalog_target):
     ingest(ctx, DS)
     convert(ctx, DS, "v1", backoff_s=0, max_invalid_fraction=0.4)  # episode 2 is quarantined
     with TestClient(create_app(catalog_target or ctx.paths.db)) as c:

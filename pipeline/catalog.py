@@ -117,24 +117,26 @@ class Catalog:
                               max_invalid_fraction: float | None = None) -> int:
         """A version is fixed at creation: conversion params and the share of
         episodes it may quarantine. Asking for other settings under the same
-        name is refused, so a version name always means one thing."""
+        name is refused, so a version name always means one thing.
+
+        Several workers may start the same version at once: the insert ignores
+        a conflict, and every worker then reads back the one row that won."""
         p = json.dumps(params, sort_keys=True)
+        if max_invalid_fraction is not None and not 0 <= max_invalid_fraction < 1:
+            raise ValueError("max_invalid_fraction must be in [0, 1)")
+        if self.one("SELECT id FROM dataset_version WHERE dataset_id = ? AND version = ?", dataset_id, version) is None:
+            frac = DEFAULT_MAX_INVALID_FRACTION if max_invalid_fraction is None else max_invalid_fraction
+            self.execute(
+                "INSERT INTO dataset_version (dataset_id, version, converter_version, params_json, max_invalid_fraction, created_at) "
+                "VALUES (?,?,?,?,?,?) ON CONFLICT (dataset_id, version) DO NOTHING",
+                dataset_id, version, converter_version, p, frac, now(),
+            )
         row = self.one("SELECT id, params_json, converter_version, max_invalid_fraction FROM dataset_version "
                        "WHERE dataset_id = ? AND version = ?", dataset_id, version)
-        if row:
-            if (row["params_json"] != p or row["converter_version"] != converter_version
-                    or (max_invalid_fraction is not None and abs(row["max_invalid_fraction"] - max_invalid_fraction) > 1e-9)):
-                raise ValueError(f"version {version} already exists with different settings; use a new version name")
-            return row["id"]
-        if max_invalid_fraction is None:
-            max_invalid_fraction = DEFAULT_MAX_INVALID_FRACTION
-        if not 0 <= max_invalid_fraction < 1:
-            raise ValueError("max_invalid_fraction must be in [0, 1)")
-        return self.insert(
-            "INSERT INTO dataset_version (dataset_id, version, converter_version, params_json, max_invalid_fraction, created_at) "
-            "VALUES (?,?,?,?,?,?)",
-            dataset_id, version, converter_version, p, max_invalid_fraction, now(),
-        )
+        if (row["params_json"] != p or row["converter_version"] != converter_version
+                or (max_invalid_fraction is not None and abs(row["max_invalid_fraction"] - max_invalid_fraction) > 1e-9)):
+            raise ValueError(f"version {version} already exists with different settings; use a new version name")
+        return row["id"]
 
     # -- runs ------------------------------------------------------------
     def start_run(self, command: str, params: dict) -> int:

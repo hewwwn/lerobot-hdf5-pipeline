@@ -9,6 +9,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 from toy_dataset import build  # noqa: E402
 
+from pipeline.catalog import Catalog  # noqa: E402
+from pipeline.common import Metrics, Paths  # noqa: E402
+from pipeline.jobs import Ctx  # noqa: E402
+
 
 @pytest.fixture
 def lerobot_root(tmp_path):
@@ -35,3 +39,12 @@ def catalog_target(request):
     yield f"{base}/{name}"
     with psycopg.connect(admin, autocommit=True) as c:
         c.execute(f"DROP DATABASE {name} WITH (FORCE)")
+
+
+@pytest.fixture
+def ctx(lerobot_root, catalog_target):
+    """Storage root with the toy dataset and a catalog on the chosen backend."""
+    paths = Paths(lerobot_root.parent.parent)
+    cat = Catalog(catalog_target or paths.db)
+    yield Ctx(paths, cat, Metrics())
+    cat.close()

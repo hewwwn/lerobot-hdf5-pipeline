@@ -4,21 +4,11 @@ import h5py
 import numpy as np
 import pytest
 
-from pipeline.catalog import Catalog
-from pipeline.common import Metrics, Paths
 from pipeline.h5store import read_frame
-from pipeline.jobs import Ctx, convert, ingest, verify
+from pipeline.jobs import convert, ingest, verify
 from pipeline.validate import validate_episode
 
 DS = "toy"
-
-
-@pytest.fixture
-def ctx(lerobot_root, catalog_target):
-    paths = Paths(lerobot_root.parent.parent)
-    cat = Catalog(catalog_target or paths.db)
-    yield Ctx(paths, cat, Metrics())
-    cat.close()
 
 
 def statuses(ctx, version):

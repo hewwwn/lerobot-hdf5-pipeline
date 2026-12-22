@@ -109,7 +109,7 @@ def convert(ctx: Ctx, name: str, version: str, params: dict | None = None, *, ma
         if up_to_date(row, target, input_sha):
             counts["skipped_up_to_date"] += 1
             continue
-        if not claim(cat, row["id"]):
+        if not claim(cat, row["id"], row):
             continue  # another worker has it
 
         provenance = {
@@ -132,11 +132,12 @@ def convert(ctx: Ctx, name: str, version: str, params: dict | None = None, *, ma
             continue
 
         report = outcome["report"]
-        dup = duplicate_of(cat, version_id, row["id"], report.content_sha256)
-        report.results.append(Result("duplicate_episode", dup is None,
-                                     detail={"same_content_as_episode": dup} if dup is not None else {}))
-        status = "ok" if report.ok else "invalid"
         with cat.tx() as con:
+            lock_version(cat, version_id)  # duplicate check and write as one step per version
+            dup = duplicate_of(cat, version_id, row["id"], report.content_sha256, e["episode_index"])
+            report.results.append(Result("duplicate_episode", dup is None,
+                                         detail={"same_content_as_episode": dup} if dup is not None else {}))
+            status = "ok" if report.ok else "invalid"
             con.execute("DELETE FROM validation_result WHERE episode_file_id = ?", (row["id"],))
             for r in report.results:
                 con.execute(
@@ -149,6 +150,8 @@ def convert(ctx: Ctx, name: str, version: str, params: dict | None = None, *, ma
                 (status, str(target.relative_to(ctx.paths.root)), outcome["sha256"], target.stat().st_size,
                  outcome["attempts"], input_sha, report.content_sha256, now(), row["id"]),
             )
+            if report.content_sha256 is not None:
+                mark_later_duplicates(cat, version_id, row["id"], report.content_sha256, e["episode_index"])
         counts["converted"] += 1
         if status == "invalid":
             counts["invalid"] += 1
@@ -238,13 +241,21 @@ def up_to_date(row, target: Path, input_sha: str) -> bool:
     return target.exists() and target.stat().st_size == row["bytes"]
 
 
-def claim(cat: Catalog, episode_file_id: int, stale_after_s: int = 3600) -> bool:
+def claim(cat: Catalog, episode_file_id: int, seen=None, stale_after_s: int = 3600) -> bool:
+    """Mark an episode file as `running` for this worker, or say no.
+
+    No if another worker is running it (unless its claim is older than
+    `stale_after_s`: that worker died), or if the row changed since this
+    worker read it as `seen` (another worker finished or retried it in
+    between; the next run looks at it again)."""
     with cat.tx() as con:
-        r = con.execute("SELECT status, updated_at FROM episode_file WHERE id = ?" + cat.lock_row, (episode_file_id,)).fetchone()
+        r = con.execute("SELECT status, attempts, updated_at FROM episode_file WHERE id = ?" + cat.lock_row,
+                        (episode_file_id,)).fetchone()
         if r["status"] == "running":
-            age = time.time() - _epoch(r["updated_at"])
-            if age < stale_after_s:
+            if time.time() - _epoch(r["updated_at"]) < stale_after_s:
                 return False
+        elif seen is not None and (r["status"], r["attempts"], r["updated_at"]) != (seen["status"], seen["attempts"], seen["updated_at"]):
+            return False
         con.execute("UPDATE episode_file SET status='running', updated_at=? WHERE id=?", (now(), episode_file_id))
     return True
 
@@ -254,14 +265,39 @@ def _epoch(iso: str) -> float:
     return datetime.fromisoformat(iso).timestamp()
 
 
-def duplicate_of(cat: Catalog, version_id: int, file_id: int, content_sha: str | None):
+def lock_version(cat: Catalog, version_id: int) -> None:
+    """Inside cat.tx(): hold the version row until commit. On SQLite the
+    transaction already has the database write lock."""
+    if cat.is_pg:
+        cat.execute("SELECT id FROM dataset_version WHERE id = ? FOR UPDATE", version_id)
+
+
+def duplicate_of(cat: Catalog, version_id: int, file_id: int, content_sha: str | None, episode_index: int):
+    """The lowest-numbered other episode in the version with the same state
+    and action, if it comes before this one. Which copy is kept does not
+    depend on which worker finished first: always the lowest index."""
     if content_sha is None:
         return None
     r = cat.one(
-        """SELECT e.episode_index FROM episode_file f JOIN episode e ON e.id = f.episode_id
-           WHERE f.dataset_version_id = ? AND f.id != ? AND f.content_sha256 = ? ORDER BY e.episode_index LIMIT 1""",
+        """SELECT MIN(e.episode_index) AS first FROM episode_file f JOIN episode e ON e.id = f.episode_id
+           WHERE f.dataset_version_id = ? AND f.id != ? AND f.content_sha256 = ?""",
         version_id, file_id, content_sha)
-    return r["episode_index"] if r else None
+    first = r["first"] if r else None
+    return first if first is not None and first < episode_index else None
+
+
+def mark_later_duplicates(cat: Catalog, version_id: int, file_id: int, content_sha: str, episode_index: int) -> None:
+    """Episodes with the same content but a higher index that were accepted
+    before this one finished become duplicates of it."""
+    for r in cat.all(
+            """SELECT f.id FROM episode_file f JOIN episode e ON e.id = f.episode_id
+               WHERE f.dataset_version_id = ? AND f.id != ? AND f.content_sha256 = ? AND e.episode_index > ?
+                 AND f.status = 'ok'""",
+            version_id, file_id, content_sha, episode_index):
+        cat.execute("""UPDATE validation_result SET passed = 0, detail_json = ?, checked_at = ?
+                       WHERE episode_file_id = ? AND check_name = 'duplicate_episode'""",
+                    json.dumps({"same_content_as_episode": episode_index}), now(), r["id"])
+        cat.execute("UPDATE episode_file SET status = 'invalid', updated_at = ? WHERE id = ?", now(), r["id"])
 
 
 def finalize_version(ctx: Ctx, name: str, version: str, version_id: int) -> str:
@@ -276,6 +312,12 @@ def finalize_version(ctx: Ctx, name: str, version: str, version_id: int) -> str:
               few bad recordings and nobody has to guess what was dropped
 
     The manifest pins exactly which files the version holds."""
+    with ctx.cat.tx():
+        lock_version(ctx.cat, version_id)  # workers finishing at once decide one after another
+        return _finalize(ctx, name, version, version_id)
+
+
+def _finalize(ctx: Ctx, name: str, version: str, version_id: int) -> str:
     cat = ctx.cat
     rows = cat.all(
         """SELECT f.id, e.episode_index, f.status, f.path, f.sha256, f.bytes FROM episode_file f
@@ -315,7 +357,7 @@ def finalize_version(ctx: Ctx, name: str, version: str, version_id: int) -> str:
     body = json.dumps(manifest, sort_keys=True, indent=1)
     msha = sha256_text([body])
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_name(f".MANIFEST.{os.getpid()}.tmp")
     tmp.write_text(body)
     os.replace(tmp, path)
     cat.con.execute("UPDATE dataset_version SET status='complete', manifest_sha256=? WHERE id=?", (msha, version_id))

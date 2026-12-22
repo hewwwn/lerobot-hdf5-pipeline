@@ -1,0 +1,70 @@
+{
+ "dataset": "lerobot/koch_pick_place_5_lego",
+ "revision": "af1f4ff76be9fa752424b176125119744a6ef3f6",
+ "date": "2026-12-22",
+ "catalog": "PostgreSQL 16 (local)",
+ "storage": "local directory",
+ "setup": "ingest once, then 3 'pipeline.cli convert --version v1' processes started together on one machine (4 vCPU)",
+ "episodes_registered": 50,
+ "frames": 37972,
+ "raw_files": 19,
+ "workers": [
+  {
+   "converted": 17,
+   "skipped_up_to_date": 4,
+   "invalid": 0,
+   "failed": 0,
+   "version_status": "complete"
+  },
+  {
+   "converted": 17,
+   "skipped_up_to_date": 2,
+   "invalid": 0,
+   "failed": 0,
+   "version_status": "building"
+  },
+  {
+   "converted": 16,
+   "skipped_up_to_date": 4,
+   "invalid": 0,
+   "failed": 0,
+   "version_status": "building"
+  }
+ ],
+ "convert_wall_seconds": 190,
+ "each_episode_converted_once": true,
+ "attempts_all_1": true,
+ "version": {
+  "status": "complete",
+  "ok": 50,
+  "quarantined": 0,
+  "allowed_invalid": 2,
+  "hdf5_bytes": 6449799072
+ },
+ "verify": {
+  "checked": 50,
+  "corrupt": 0
+ },
+ "camera_sync_max_offset_ms": {
+  "laptop": 0.002,
+  "phone": 0.002,
+  "tolerance_ms": 16.667
+ },
+ "warnings": {
+  "frozen_camera": [
+   {
+    "episode": 37,
+    "camera": "phone",
+    "identical_frames": 494,
+    "from_frame": 382
+   },
+   {
+    "episode": 38,
+    "camera": "phone",
+    "identical_frames": 238,
+    "from_frame": 0
+   }
+  ],
+  "note": "Confirmed on frames decoded straight from the source AV1 video: the phone camera repeats one image from episode 37 frame 382 to episode 38 frame 237 (732 frames, about 24 s at 30 fps). A defect in the public dataset, not in the conversion. Warning severity, so both episodes stay in the version."
+ }
+}
